@@ -1,0 +1,600 @@
+% By Aditeya Natarajan.
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{booktabs,graphicx,microtype,caption,enumitem,array}
+\usepackage{siunitx}
+\usepackage[section]{placeins}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+\graphicspath{{figures/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\input{numbers.tex}
+
+\newtheorem{proposition}{Proposition}
+\newcommand{\T}{^{\mathsf{T}}}
+\newcommand{\inv}{^{-1}}
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\mat}[1]{\mathbf{#1}}
+\newcommand{\om}{\vect{\omega}}
+\newcommand{\skewm}[1]{\left[#1\right]_{\times}}
+\newcommand{\phimin}{\varphi_{\min}}
+\newcommand{\pc}{\,\%}
+\DeclareMathOperator{\clip}{clip}
+\DeclareMathOperator{\sign}{sign}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\title{\textbf{Penumbra}\\[4pt]\large Fault Diagnosis, Recovery and Sun Avoidance\\ for a Simulated Satellite}
+\author{Aditeya Natarajan\\\small Instrumentation and Control Engineering, National Institute of Technology Tiruchirappalli}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent A satellite must detect, identify and survive its own failures without ground help. Penumbra simulates a small satellite that suffers sensor and reaction-wheel faults while turning between targets, and asks whether it can recover without pointing its camera at the sun. It combines an extended Kalman filter that can run without either of its two attitude sensors, a safety guard based on a control barrier function, and four diagnosis methods. Comparing how fast evidence builds up with how fast the satellite drifts gives a prediction of which gyro drifts are survivable, and it matched all \resRaceRuns{} simulated outcomes. It also shows that the satellite can usually afford to wait but cannot afford a wrong decision. A classical test redesigned to wait for enough evidence never broke the sun limit in \resPatPooledN{} faulted missions, \resNFault{} of them flown only after its design was fixed. Its success rate on the main test set was \resSuccessPat\pc{}, compared with \resSuccessRep\pc{} for the same test without waiting, \resSuccessFor\pc{} for a random forest and \resSuccessUnp\pc{} with no protection.
+\end{abstract}
+
+\section{The problem}
+A satellite cannot be repaired after launch. When a sensor drifts or a reaction wheel weakens, the flight software must notice, decide which part failed, and carry on without it. A wrong decision can do more harm than the fault: the satellite may discard a healthy sensor and trust the broken one. Meanwhile the hazards of normal operation remain. A camera that sweeps across the sun can be destroyed in seconds.
+
+This project asks:
+\begin{quote}
+\emph{After something breaks, can the satellite still recover without pointing its camera at the sun? And does machine learning diagnose the fault better than classical statistics at the same false alarm rate?}
+\end{quote}
+
+A penumbra is the partly lit edge of a shadow, and the project is named for the edge of the region where it is safe to point. The work was done entirely in simulation. \Cref{sec:model} derives the satellite model. \Cref{sec:estimation,sec:diagnosis,sec:guard} develop the estimator, the diagnosis methods and the sun-avoidance guard. \Cref{sec:survival} works out which faults can be survived and how sure the satellite should be before it acts. \Cref{sec:results} compares the methods on missions that were not used for tuning, and \cref{sec:limits} lists what the results do not show.
+
+\section{Satellite model}\label{sec:model}
+
+\subsection{Attitude and rotation}
+The attitude is a unit quaternion $\vect{q}=[q_0,\ \vect{q}_v\T]\T$ that rotates body vectors into the inertial frame. With body rate $\om$,
+\begin{equation}
+  \dot{\vect{q}} = \tfrac12\,\vect{q}\otimes\begin{bmatrix}0\\ \om\end{bmatrix}.
+  \label{eq:kinematics}
+\end{equation}
+
+The satellite has inertia $\mat{J}$ and four wheels with spin inertia $J_w$ and speeds $\vect{\Omega}\in\mathbb{R}^4$. The columns of $\mat{A}\in\mathbb{R}^{3\times4}$ are the wheel axes, arranged as a pyramid:
+\begin{equation}
+  \mat{A}=\frac{1}{\sqrt3}\begin{bmatrix}1&-1&-1&1\\1&1&-1&-1\\1&1&1&1\end{bmatrix}.
+\end{equation}
+Any three columns are linearly independent, so three-axis control survives the loss of any one wheel. The total angular momentum in body axes is
+\begin{equation}
+  \vect{h}=\mat{J}\om+\mat{A}J_w\vect{\Omega}.
+  \label{eq:momentum}
+\end{equation}
+Only external torque $\vect{\tau}_d$ can change momentum in the inertial frame. In the rotating body frame this gives $\dot{\vect{h}}+\om\times\vect{h}=\vect{\tau}_d$, and therefore
+\begin{equation}
+  \boxed{\;\mat{J}\dot{\om}=\vect{\tau}_d-\mat{A}J_w\dot{\vect{\Omega}}-\om\times\left(\mat{J}\om+\mat{A}J_w\vect{\Omega}\right)\;}
+  \label{eq:euler}
+\end{equation}
+Wheel $i$ is driven by motor torque $u_i$ and slowed by viscous and Coulomb friction:
+\begin{equation}
+  J_w\dot{\Omega}_i=\eta_i u_i-\mu_i f_i(\Omega_i),\qquad
+  f_i(\Omega)=c_i\Omega+\tau_i\tanh\!\left(\Omega/\Omega_s\right).
+  \label{eq:wheel}
+\end{equation}
+A healthy wheel has $\eta_i=\mu_i=1$. Equations \eqref{eq:kinematics}--\eqref{eq:wheel} are integrated with the classical fourth-order Runge--Kutta method at $\Delta t=\SI{0.1}{\second}$. Automated tests confirm that total momentum is conserved when $\vect{\tau}_d=\vect{0}$ and that the integration error falls as $\Delta t^4$.
+
+\begin{table}[ht]
+\centering\small
+\caption{Main simulation parameters.}\label{tab:params}
+\setlength{\tabcolsep}{4pt}\begin{tabular}{@{}ll@{\hspace{1.6em}}ll@{}}
+\toprule
+Body inertia & $\diag(0.12,\,0.10,\,0.07)$ \si{\kilo\gram\metre\squared} & Gyro noise ($1\sigma$) & \SI{1e-4}{\radian\per\second}\\
+Wheel inertia $J_w$ & \SI{2e-5}{\kilo\gram\metre\squared} & Tracker noise per axis ($1\sigma$) & \SI{1e-4}{\radian}\\
+Wheel torque limit $u_{\max}$ & \SI{2}{\milli\newton\metre} & Wheel speed noise ($1\sigma$) & \SI{0.2}{\radian\per\second}\\
+Wheel speed limit & \SI{628}{\radian\per\second} & Gyro, wheel sensor rate & \SI{10}{\hertz}\\
+Slew rate limit & \SI{3}{\degree\per\second} & Star tracker rate & \SI{2}{\hertz}\\
+Keep-out half-angle $\phimin$ & \ang{30} & Guard margin $\delta$ & \ang{2}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Injected faults}
+Each faulted mission contains one of six faults, with a random start time, location and severity (\cref{tab:faults}). A stuck sensor keeps its electronic noise, so it cannot be caught by looking for repeated values.
+
+\begin{table}[ht]
+\centering\small
+\caption{Fault types and severity ranges.}\label{tab:faults}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Fault & Effect & Severity\\
+\midrule
+Gyro drift & Bias on one axis grows linearly & \num{2e-5} to \SI{5e-4}{\radian\per\second\squared} (log-uniform)\\
+Gyro stuck & Output frozen at its value at onset & ---\\
+Tracker stuck & Attitude frozen at its value at onset & ---\\
+Tracker offset & Constant rotation added & \ang{0.3} to \ang{5}\\
+Wheel torque loss & Motor effectiveness $\eta_i$ drops & 0 to 0.6\\
+Wheel friction & Friction multiplier $\mu_i$ rises & 3 to 10\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Identifying wheel friction}
+The friction coefficients are estimated instead of assumed. A simulated spin test sweeps each wheel through both directions while recording the command and the noisy speed. Rearranging \eqref{eq:wheel} for a healthy wheel gives a model that is linear in the unknowns:
+\begin{equation}
+  \underbrace{u_k-J_w\frac{\Omega_{k+1}-\Omega_k}{T}}_{y_k}
+  =\underbrace{\begin{bmatrix}\bar\Omega_k & \overline{\tanh(\Omega/\Omega_s)}_k\end{bmatrix}}_{\vect{x}_k\T}
+  \begin{bmatrix}c\\ \tau\end{bmatrix}+e_k,
+  \qquad
+  \begin{bmatrix}\hat c\\ \hat\tau\end{bmatrix}=\left(\mat{X}\T\mat{X}\right)\inv\mat{X}\T\vect{y}.
+\end{equation}
+Averaging over $T=\SI{1}{\second}$ blocks suppresses the noise that differentiation would amplify. The largest error in any of the eight coefficients is \resFricErr\pc{} (\cref{fig:friction}).
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.72\linewidth]{friction}
+\caption{Friction identification for one wheel. The step at zero speed is Coulomb friction and the slope is viscous friction.}\label{fig:friction}
+\end{figure}
+
+\section{Estimation and control}\label{sec:estimation}
+
+\subsection{Extended Kalman filter}
+A four-component quaternion has only three degrees of freedom, so an ordinary Kalman filter would carry a singular covariance. The multiplicative filter \cite{lefferts1982,markley2014} instead estimates a small three-component error $\delta\vect{\theta}$ about a reference quaternion, $\vect{q}=\hat{\vect{q}}\otimes\exp(\delta\vect{\theta}/2)$. The error state is
+\begin{equation}
+  \delta\vect{x}=\begin{bmatrix}\delta\vect{\theta}\T & \delta\om\T & \delta\vect{b}\T\end{bmatrix}\T\in\mathbb{R}^9,
+\end{equation}
+where $\vect{b}$ is the gyro bias.
+
+\paragraph{Prediction.} Many attitude filters use the gyro to drive the prediction and so cannot run without it. Here the rate is predicted from conservation of momentum, using \emph{measured} wheel speeds $\tilde{\vect{\Omega}}$ in \eqref{eq:euler}:
+\begin{equation}
+  \hat{\om}_{k+1}=\hat{\om}_k-\mat{J}\inv\mat{A}J_w\left(\tilde{\vect{\Omega}}_{k+1}-\tilde{\vect{\Omega}}_k\right)-\Delta t\,\mat{J}\inv\left(\hat{\om}_k\times\hat{\vect{h}}_k\right).
+  \label{eq:predict}
+\end{equation}
+This has two benefits. The gyro becomes an optional measurement, and a weak motor does not corrupt the prediction because its true speed is measured. To first order in $\Delta t$ the error dynamics are
+\begin{equation}
+  \mat{F}=\begin{bmatrix}
+  \mat{I}-\Delta t\skewm{\hat{\om}} & \Delta t\,\mat{I} & \mat{0}\\
+  \mat{0} & \mat{I}-\Delta t\,\mat{J}\inv\!\left(\skewm{\hat{\om}}\mat{J}-\skewm{\hat{\vect{h}}}\right) & \mat{0}\\
+  \mat{0} & \mat{0} & \mat{I}\end{bmatrix},\qquad
+  \mat{P}\leftarrow\mat{F}\mat{P}\mat{F}\T+\mat{Q}.
+\end{equation}
+
+\paragraph{Correction.} The two sensors give the residuals
+\begin{align}
+  \vect{r}_g&=\tilde{\om}-\hat{\om}-\hat{\vect{b}}, & \mat{H}_g&=\begin{bmatrix}\mat{0}&\mat{I}&\mat{I}\end{bmatrix},\\
+  \vect{r}_t&=2\,\sign(e_0)\,\vect{e}_v,\quad \vect{e}=\hat{\vect{q}}\inv\otimes\tilde{\vect{q}}, & \mat{H}_t&=\begin{bmatrix}\mat{I}&\mat{0}&\mat{0}\end{bmatrix}.
+\end{align}
+Each is applied with the standard gain and the Joseph form of the covariance update, which preserves symmetry and positive definiteness:
+\begin{equation}
+  \mat{S}=\mat{H}\mat{P}\mat{H}\T+\mat{R},\qquad \mat{K}=\mat{P}\mat{H}\T\mat{S}\inv,\qquad
+  \mat{P}\leftarrow(\mat{I}-\mat{K}\mat{H})\mat{P}(\mat{I}-\mat{K}\mat{H})\T+\mat{K}\mat{R}\mat{K}\T.
+\end{equation}
+
+\subsection{Pointing controller}
+Each axis is treated as a double integrator $\ddot\theta=a$. Minimising $\int(q_1\theta^2+q_2\dot\theta^2+r a^2)\,dt$ leads to a Riccati equation that can be solved by hand, giving $a=-k_1\theta-k_2\dot\theta$ with
+\begin{equation}
+  k_1=\sqrt{q_1/r},\qquad k_2=\sqrt{q_2/r+2k_1}.
+\end{equation}
+The law is implemented as an outer angle loop with gain $k_1/k_2$, a slew-rate limit, and an inner rate loop with gain $k_2$. Gyroscopic torque and identified friction are cancelled by feedforward. The body torque $\vect{\tau}$ is shared among the wheels by the pseudoinverse, $\vect{u}=-\mat{A}^{+}\vect{\tau}$. When a wheel is switched off, its column in $\mat{A}$ is set to zero and the pseudoinverse is recomputed.
+
+\section{Fault diagnosis}\label{sec:diagnosis}
+
+\subsection{Residuals}
+All methods see the same three residuals over a sliding \SI{10}{\second} window. The first two are the filter innovations, whitened using the Cholesky factor $\mat{S}=\mat{L}\mat{L}\T$:
+\begin{equation}
+  \vect{\nu}=\mat{L}\inv\vect{r}\ \sim\ \mathcal{N}(\vect{0},\mat{I})\quad\text{when everything is healthy.}
+\end{equation}
+The third compares each wheel with its friction model over an interval $T=\SI{0.5}{\second}$, where a bar denotes the average over that interval:
+\begin{equation}
+  \rho_i=\frac{1}{\sigma_\rho}\left[J_w\frac{\Delta\tilde\Omega_i}{T}-\left(\bar u_i-\overline{f_i(\tilde\Omega_i)}\right)\right],\qquad
+  \sigma_\rho=\frac{\sqrt2\,\sigma_\Omega J_w}{T}.
+\end{equation}
+
+\subsection{Method 1: chi-square test}
+For $n$ whitened samples of dimension $m$ in the window, two statistics respond to different faults. The first grows with excess scatter and the second with a steady offset:
+\begin{equation}
+  D=\sum_{k=1}^{n}\vect{\nu}_k\T\vect{\nu}_k\sim\chi^2_{nm},\qquad
+  M=\frac1n\Big\|\sum_{k=1}^{n}\vect{\nu}_k\Big\|^2\sim\chi^2_{m}.
+\end{equation}
+To compare channels with different degrees of freedom, each statistic is mapped to an approximate standard normal score by the Wilson--Hilferty transformation \cite{wilson1931}:
+\begin{equation}
+  z(x;k)=\frac{(x/k)^{1/3}-\left(1-\frac{2}{9k}\right)}{\sqrt{2/(9k)}}.
+\end{equation}
+An alarm is raised when the largest score exceeds a threshold on two consecutive checks, \SI{0.5}{\second} apart. The channel with the largest score is blamed.
+
+\subsection{Method 2: replay test}
+The first method has a weakness. A faulty gyro pulls the estimate away from the truth, and the precise star tracker then appears to be the one that disagrees. The replay test uses the same alarm but settles the blame differently. The filter is rewound by up to \SI{20}{\second} and replayed twice, once without the gyro and once without the tracker. If the gyro is at fault, the filter without it agrees with the tracker. The method blames the sensor whose removal leaves the smaller misfit:
+\begin{equation}
+  \hat{\jmath}=\argmin_{j\in\{\text{gyro},\,\text{tracker}\}}\ \max\left\{z(D_{-j}),\,z(M_{-j})\right\}.
+\end{equation}
+
+A more patient version of this test, called the patient replay test, follows from the analysis in \cref{sec:patient}.
+
+\subsection{Method 3: random forest}
+A random forest \cite{breiman2001,pedregosa2011} with 100 trees receives 14 summary features of the same window, such as the size and mean of each residual and the correlation between a wheel's residual and its command. It was trained on \resTrainWindows{} windows from \resTrainRuns{} simulated missions. On windows from missions held out of training it chose the right class among seven \resWindowAcc\pc{} of the time. An alarm is raised on $1-P(\text{healthy})$ and the part with the highest total probability is blamed.
+
+\subsection{A fair comparison}
+A detector can always be made more sensitive by accepting more false alarms, so all thresholds are set to the same target. For each of \resCalibRuns{} separate fault-free missions, the highest score that lasted for two checks was recorded. The threshold is the 98th percentile of those peaks, which targets a \SI{2}{\percent} false alarm rate per four-minute mission. Training, calibration and test missions use separate random seeds. The training setup and the replay test were settled on a further set of development missions before any test mission was run.
+
+\subsection{Recovery}
+If a wheel is blamed, it is switched off and its work is reallocated. If a sensor is blamed, the filter is rewound to its oldest stored snapshot (up to \SI{20}{\second} back) and the stored measurements are replayed without that sensor. This removes the effect of the bad data, provided the fault is caught within that time.
+
+\section{Sun-avoidance guard}\label{sec:guard}
+The guard sits between the controller and the motors. It does not need to trust the controller. It changes a command only when the command would remove the satellite's ability to stop before the keep-out zone.
+
+\subsection{Geometry}
+Let $\vect{s}$ be the sun direction in body axes, $\vect{b}$ the camera axis, and $\varphi$ the angle between them. The unit vector $\vect{n}=(\vect{s}\times\vect{b})/\|\vect{s}\times\vect{b}\|$ is the axis about which rotation moves the camera directly away from the sun. Since $\dot{\vect{s}}=-\om\times\vect{s}$, differentiating $\cos\varphi=\vect{s}\T\vect{b}$ twice gives
+\begin{align}
+  \dot\varphi&=\vect{n}\T\om, \label{eq:phidot}\\
+  \ddot\varphi&=\vect{n}\T\dot{\om}+\frac{\om\T(\dot{\vect{s}}\times\vect{b})-\dot\varphi^2\cos\varphi}{\sin\varphi}. \label{eq:phiddot}
+\end{align}
+Substituting \eqref{eq:euler} and \eqref{eq:wheel} shows that $\ddot\varphi$ is affine in the motor torques:
+\begin{equation}
+  \ddot\varphi=\vect{a}\T\vect{u}+c,\qquad \vect{a}=-\mat{A}\T\mat{J}\inv\vect{n},
+  \label{eq:affine}
+\end{equation}
+where $c$ collects the friction, gyroscopic and geometric terms.
+
+\subsection{Barrier function}
+Let $d=\varphi-(\phimin+\delta)$ be the distance to the padded boundary. A satellite that can brake at $a_b$ stops within distance $d$ if its closing speed is at most $\sqrt{2a_bd}$. This suggests the control barrier function \cite{ames2017,ames2019}
+\begin{equation}
+  H=\dot\varphi+\kappa(d),\qquad
+  \kappa(d)=\begin{cases}\sqrt{2a_bd}, & d\ge d_0,\\[2pt] k_0+\dfrac{a_b}{k_0}(d-d_0), & d<d_0,\end{cases}
+  \qquad k_0=\sqrt{2a_bd_0}.
+\end{equation}
+The straight-line piece avoids the infinite slope of the square root at $d=0$, and the two pieces meet with equal value and slope. The guard enforces
+\begin{equation}
+  \dot H=\ddot\varphi+\kappa'(d)\,\dot\varphi\ \ge\ -\gamma H.
+  \label{eq:cbf}
+\end{equation}
+
+\begin{proposition}\label{prop:safe}
+Suppose $\varphi$ is known exactly, \eqref{eq:cbf} holds at all times, and initially $H\ge0$ and $d\ge-d_0$. Then $\varphi(t)\ge\phimin+\delta-d_0$ for all $t\ge0$.
+\end{proposition}
+\begin{proof}
+From \eqref{eq:cbf}, $\frac{d}{dt}\left(e^{\gamma t}H\right)=e^{\gamma t}(\dot H+\gamma H)\ge0$, so $H(t)\ge e^{-\gamma t}H(0)\ge0$. Hence $\dot d=\dot\varphi\ge-\kappa(d)$. On the straight-line piece, $\kappa(d)=0$ where
+\[
+  d=d_0-\frac{k_0^2}{a_b}=d_0-2d_0=-d_0 .
+\]
+The constant $d=-d_0$ is therefore an equilibrium of the comparison equation $\dot y=-\kappa(y)$, whose right-hand side is locally Lipschitz. By the comparison lemma, a trajectory with $d(0)\ge-d_0$ satisfies $d(t)\ge-d_0$ for all $t\ge0$.
+\end{proof}
+
+With $\delta=\ang{2}$ and $d_0=\ang{0.5}$, the bound is \ang{31.5}. The guarantee has conditions. The motors must be able to deliver the required acceleration, the state must be known, and time must be continuous. The braking authority $\min_{\vect{n}}u_{\max}\|\mat{A}\T\mat{J}\inv\vect{n}\|_1$ is \SI{0.0296}{\radian\per\second\squared} with four wheels and \SI{0.0148}{\radian\per\second\squared} with any three. Both exceed the assumed $a_b=\SI{0.010}{\radian\per\second\squared}$. The remainder is margin for friction and gyroscopic effects, which has been tested but not proven sufficient. The \ang{2} padding covers sampling and estimation error, and a faulty sensor can exceed it.
+
+\subsection{Smallest safe correction}
+Combining \eqref{eq:affine} and \eqref{eq:cbf} gives one linear constraint. The guard solves
+\begin{equation}
+  \min_{\vect{v}}\ \tfrac12\|\vect{v}-\vect{u}\|^2\quad\text{subject to}\quad
+  \vect{a}\T\vect{v}\ge\beta,\quad \vect{l}\le\vect{v}\le\vect{m},
+  \label{eq:qp}
+\end{equation}
+with $\beta=-\gamma H-\kappa'(d)\dot\varphi-c$. This small quadratic program needs no general solver.
+
+\begin{proposition}
+If \eqref{eq:qp} is feasible, its solution is $\vect{v}(\lambda)=\clip(\vect{u}+\lambda\vect{a},\,\vect{l},\,\vect{m})$ for the smallest $\lambda\ge0$ such that $\vect{a}\T\vect{v}(\lambda)\ge\beta$.
+\end{proposition}
+\begin{proof}
+For a fixed multiplier $\lambda\ge0$ on the linear constraint, the Lagrangian
+\[
+  \mathcal{L}(\vect{v},\lambda)=\sum_{i=1}^{4}\left[\tfrac12(v_i-u_i)^2-\lambda a_iv_i\right]+\lambda\beta
+\]
+separates by component, and its minimiser over the box is $\clip(u_i+\lambda a_i,\,l_i,\,m_i)$. Each product $a_iv_i(\lambda)$ is continuous and non-decreasing in $\lambda$. If $\lambda=0$ satisfies the constraint, it is optimal. Otherwise, continuity gives a smallest $\lambda>0$ with $\vect{a}\T\vect{v}(\lambda)=\beta$, which satisfies complementary slackness. The problem is convex, so these conditions are sufficient.
+\end{proof}
+
+Because $\vect{a}\T\vect{v}(\lambda)$ is monotone, bisection on one number finds the answer in a fixed number of steps, which suits a microcontroller. Tests on 30 random problems agree with a general-purpose optimiser.
+
+\section{How sure, and how soon?}\label{sec:survival}
+A fault starts a race. The satellite must collect enough evidence to name the broken part before it drifts into danger. This section works out both sides of the race, tests the predictions against the full simulation, and uses the result to improve the replay test.
+
+\subsection{How fast evidence arrives}\label{sec:evidence}
+A sensor fault adds a signal $\vect{f}_k$ to a measurement. For small errors the filter is linear, so the mean estimation error $\bar{\vect{e}}$ (true minus estimated) obeys the filter's own recursion, driven by the fault:
+\begin{equation}
+  \bar{\vect{e}}\leftarrow\mat{F}\bar{\vect{e}},\qquad
+  \vect{s}_k=\mat{L}\inv\!\left(\mat{H}\bar{\vect{e}}+\vect{f}_k\right),\qquad
+  \bar{\vect{e}}\leftarrow\bar{\vect{e}}-\mat{K}\left(\mat{H}\bar{\vect{e}}+\vect{f}_k\right).
+  \label{eq:signature}
+\end{equation}
+The vector $\vect{s}_k$ is the \emph{signature} of the fault in the whitened residuals. A healthy residual is $\mathcal{N}(\vect{0},\mat{I})$ and a faulty one is $\mathcal{N}(\vect{s}_k,\mat{I})$, so each sample changes the log-likelihood ratio by
+\begin{equation}
+  \ln\frac{p(\vect{\nu}_k\mid\text{fault})}{p(\vect{\nu}_k\mid\text{healthy})}=\vect{s}_k\T\vect{\nu}_k-\tfrac12\|\vect{s}_k\|^2 .
+\end{equation}
+If the fault is present, the mean of this quantity is $\tfrac12\|\vect{s}_k\|^2=\tfrac12\left(\mat{H}\bar{\vect{e}}+\vect{f}_k\right)\T\mat{S}\inv\left(\mat{H}\bar{\vect{e}}+\vect{f}_k\right)$. The \emph{time to be sure} is therefore the first time that
+\begin{equation}
+  \Lambda(t)=\tfrac12\sum_{t_k\le t}\|\vect{s}_k\|^2\ \ge\ \Lambda^\star,
+  \label{eq:sure}
+\end{equation}
+where $\Lambda^\star$ is the evidence required. The recursion matters because the filter absorbs part of a slow drift as if it were bias, and this hides some of the evidence.
+
+\subsection{How sure to be}\label{sec:sure}
+Let $p$ be the probability that the suspected part is broken, $L_w$ the cost of switching off a healthy part and $L_0$ the cost of never acting. If this is the last chance to decide, acting has the lower expected cost when
+\begin{equation}
+  (1-p)L_w<pL_0\quad\Longleftrightarrow\quad p>\frac{L_w}{L_w+L_0}.
+  \label{eq:last}
+\end{equation}
+Usually it is not the last chance, and waiting for one more check costs little. Suppose the satellite acts once its chance of being wrong has fallen to $\alpha$. This takes about $\ln(1/\alpha)$ of evidence. If each check adds evidence $G$ and costs $c$ in waiting, the total expected cost is
+\begin{equation}
+  C(\alpha)=\alpha L_w+\frac{c}{G}\ln\frac1\alpha,\qquad
+  C'(\alpha)=L_w-\frac{c}{G\alpha}=0\ \Longrightarrow\ \boxed{\;\alpha^\star=\frac{c}{G\,L_w}\;}
+  \label{eq:alpha}
+\end{equation}
+This is a minimum because $C''(\alpha)=c/(G\alpha^2)>0$. It is the sequential testing trade-off studied by Wald \cite{wald1945}. The evidence required is $\Lambda^\star=\ln\left[(1-\alpha^\star)/\alpha^\star\right]$.
+
+The costs were measured on \resCostRuns{} development runs with sensor faults, using the chance of breaking the sun limit as the cost. Never acting gave $L_0=\resCostWait\pc$ and always dropping the healthy sensor gave $L_w=\resCostWrong\pc$. Spreading $L_0$ over the average of \resCostChecks{} checks left in a mission gives $c$. With a cautious $G=1$ per check, $\alpha^\star=\resErrProb$ and $\Lambda^\star=\resEvidence$. The satellite should be \resSurePct\pc{} sure before it acts, far stricter than the \resLastChance\pc{} of the last-chance rule \eqref{eq:last}.
+
+\subsection{How soon danger arrives}
+The simplest model of a drifting satellite has a constant drift $b$ pulled back by a correction of strength $k$:
+\begin{equation}
+  \dot\theta=b-k\theta,\quad\theta(0)=0\quad\Longrightarrow\quad \theta(t)=\frac bk\left(1-e^{-kt}\right).
+\end{equation}
+If the sun zone is a distance $m$ away, it is never reached when $b\le km$. Otherwise it is reached at $t=-\frac1k\ln\left(1-km/b\right)$. A fault that is being corrected therefore settles, and the question is only where.
+
+The real loop behaves in the same way with more states. For a gyro whose bias grows at rate $r$, \eqref{eq:signature} gives the errors $\bar e_\theta$ and $\bar e_\omega$ in angle and rate. The controller of \cref{sec:estimation}, with outer gain $k_p=k_1/k_2$, acts on the estimate, so the true pointing error on one axis obeys
+\begin{equation}
+  \ddot\theta=k_2\left[-k_p(\theta-\bar e_\theta)-(\dot\theta-\bar e_\omega)\right]
+  \quad\Longrightarrow\quad
+  \theta_{\text{settled}}=\bar e_\theta+\bar e_\omega/k_p .
+  \label{eq:settle}
+\end{equation}
+Both errors are proportional to $r$. While the star tracker is in use they level off. If the healthy tracker is dropped by mistake, nothing holds them back and
+\begin{equation}
+  \theta_{\text{wrong}}(t)\approx\tfrac12rt^2+rt/k_p .
+  \label{eq:wrong}
+\end{equation}
+
+For the fastest drift in \cref{tab:faults}, doing nothing for \SI{120}{\second} costs \ang{\resDriftWait}, while dropping the wrong sensor costs \ang{\resDriftWrong}. The ideal test needs only \SI{\resDriftSure}{\second} to be sure. This explains two observations in \cref{sec:results}. With no diagnosis, gyro drift never broke the sun limit, because \ang{\resDriftWait} is less than the guard's \ang{2} margin. With a wrong diagnosis, it sometimes did.
+
+\subsection{Testing the predictions}
+Each combination of drift rate and starting distance $m$ now has a predicted fate. \Cref{fig:map} compares these with the full nonlinear simulation, with the guard switched off so that only the race is tested. The \resRaceN{} random cases were each flown three ways: do nothing, drop the gyro once sure, and drop the healthy tracker at that same moment. The test that decides when it is sure accumulates \eqref{eq:sure} from noisy residuals. It is told the drift rate and start time, so its speed is a best case.
+
+The prediction was right in \resRaceOk{} of \resRaceRuns{} runs. The sun zone was entered in \resRaceViolWait{} runs when nothing was done, in \resRaceViolWrong{} after the wrong decision and in \resRaceViolRight{} after the right one. When nothing was done, the typical (median) error in the predicted drift was \resWaitErrMed\pc{}. The typical error in the time to be sure was \SI{\resSureErr}{\second} (\cref{fig:certainty}).
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.84\linewidth]{survival_map}
+\caption{Which gyro drifts can be survived. Lines are predictions and points are simulated missions. In the blue region the satellite is safe if it does nothing and lost if it makes the wrong decision. The orange line bends upwards at the right, where the drift exceeds the slew-rate limit and the satellite can no longer hold its position.}\label{fig:map}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.92\linewidth]{certainty}
+\caption{Left: the cost in \eqref{eq:alpha}, with the best choice marked by the vertical line. Right: predicted and simulated time to be sure.}\label{fig:certainty}
+\end{figure}
+
+The large blue region is the main lesson. For these faults the satellite nearly always has time to be careful, and what it cannot afford is a wrong decision.
+
+\subsection{A patient replay test}\label{sec:patient}
+The replay test of \cref{sec:diagnosis} always names a sensor as soon as the alarm sounds. On the development missions, every wrong choice between the two sensors was made when \emph{both} replays still fitted well, so the choice was little better than a guess.
+
+The remedy is to ask for the evidence $\Lambda^\star$ first. Let $z_{-j}$ be the misfit after removing sensor $j$. If the remaining sensor is healthy, $z_{-j}$ is approximately standard normal. If it is broken, $z_{-j}$ is treated as equally likely to take any value. With equal prior odds, the log-odds between the two sensors are then
+\begin{equation}
+  \ell=\tfrac12\left|\max(z_{-g},0)^2-\max(z_{-t},0)^2\right| .
+\end{equation}
+Negative misfits count as zero because an unusually good fit is not a sign of a fault. If $\ell\ge\Lambda^\star$ the satellite acts. Otherwise it keeps both sensors and asks again \SI{0.5}{\second} later. Nothing else changes, and no training data are needed. \Cref{sec:results} compares this version with the others.
+
+\subsection{A turn that exposes stuck sensors}\label{sec:wiggle}
+A stuck sensor is invisible while the satellite holds still. The fault then appears in the middle of the next turn, which is the worst time. A small deliberate turn beforehand would expose it, so what is the best one?
+
+Let $\vect{a}\in\mathbb{R}^{100}$ hold the accelerations over \SI{10}{\second}. The rates $\mat{W}\vect{a}$ and angles $\mat{T}\vect{a}$ are linear in $\vect{a}$. A stuck gyro misses the first and a stuck tracker misses the second, each up to an unknown constant that the centring matrix $\mat{C}=\mat{I}-\frac1n\vect{1}\vect{1}\T$ removes. The signal energies are quadratic forms:
+\begin{equation}
+  E_g=\vect{a}\T\mat{M}_g\vect{a},\quad \mat{M}_g=\frac{\mat{W}\T\mat{C}\mat{W}}{\sigma_g^2},\qquad
+  E_t=\vect{a}\T\mat{M}_t\vect{a},\quad \mat{M}_t=\frac{\mat{T}\T\mat{C}\mat{T}}{\sigma_t^2},
+\end{equation}
+where $\mat{T}$ keeps only the rows at which the tracker is read. The turn must end at rest where it began. These two linear conditions are met by writing $\vect{a}=\mat{Z}\vect{y}$, where the orthonormal columns of $\mat{Z}$ span the null space of the conditions.
+
+\begin{proposition}\label{prop:wiggle}
+For any $\mu\in[0,1]$ and any admissible turn with $\|\vect{a}\|^2=\varepsilon$,
+\[
+  \min(E_g,E_t)\ \le\ \varepsilon\,\lambda_{\max}\!\left(\mat{Z}\T\left[\mu\mat{M}_g+(1-\mu)\mat{M}_t\right]\mat{Z}\right).
+\]
+A turn that attains this bound for some $\mu$ is optimal for its control effort.
+\end{proposition}
+\begin{proof}
+The smaller of two numbers is at most any weighted average of them, so $\min(E_g,E_t)\le\vect{a}\T[\mu\mat{M}_g+(1-\mu)\mat{M}_t]\vect{a}$. Substituting $\vect{a}=\mat{Z}\vect{y}$ with $\|\vect{y}\|^2=\varepsilon$, the Rayleigh quotient is at most the largest eigenvalue. The bound holds for every admissible turn, so one that attains it cannot be beaten.
+\end{proof}
+
+Here the bound is attained at $\mu=0$: the tracker is the harder sensor to test, and the best turn is the top eigenvector of $\mat{Z}\T\mat{M}_t\mat{Z}$ (\cref{fig:wiggle}). It is flown about the line to the sun. Then $\om\parallel\vect{s}$, and since $\vect{n}\perp\vect{s}$, \eqref{eq:phidot} gives $\dot\varphi=0$: the turn does not move the camera closer to the sun.
+
+After the turn, each sensor's readings $y_k$ are fitted to the planned motion $x_k$, giving a gain $\hat\beta=\sum(x_k-\bar x)y_k/\sum(x_k-\bar x)^2$. A healthy sensor gives $\hat\beta\approx1$ and a stuck one $\hat\beta\approx0$. The log-likelihood ratio between the two is $E(\hat\beta-\tfrac12)$, so the fair threshold is one half, and noise alone crosses it with probability $Q(\sqrt E/2)$, where $Q$ is the normal tail probability. A peak of \ang{0.2} stays inside the \ang{0.5} pointing tolerance and gives $E\ge\resWigE$, so noise errors are negligible. In principle a peak of only \ang{\resWigMin} would supply the evidence $\Lambda^\star$.
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.94\linewidth]{wiggle}
+\caption{The optimal turn as seen by each sensor. Measurements are shifted to remove the unknown constant.}\label{fig:wiggle}
+\end{figure}
+
+To test it, a sensor was made to stick while the satellite was holding still, in \resWigN{} new missions per fault (\cref{tab:wiggle}). All missions used the patient replay test.
+
+\begin{table}[ht]
+\centering\small
+\caption{Stuck sensors with and without the diagnostic turn, out of \resWigN{} missions each.}\label{tab:wiggle}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Fault & Diagnostic turn & Right part named before the next turn & Broke sun limit & Success\\
+\midrule
+Gyro stuck & No & \resWigGyroBeforeOff & \resWigGyroViolOff & \resWigGyroOkOff\\
+Gyro stuck & Yes & \resWigGyroBeforeOn & \resWigGyroViolOn & \resWigGyroOkOn\\
+Tracker stuck & No & \resWigTrackBeforeOff & \resWigTrackViolOff & \resWigTrackOkOff\\
+Tracker stuck & Yes & \resWigTrackBeforeOn & \resWigTrackViolOn & \resWigTrackOkOn\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With the diagnostic turn, every stuck gyro and \resWigTrackBeforeOn{} of the \resWigN{} stuck trackers were named before the next turn began. In the other two tracker missions a false wheel alarm had already used up the software's single decision, and one of these broke the sun limit. The success rate did not change, because the patient test already recovers in time from most of these faults. The benefit is that the satellite starts its next turn knowing which sensor to trust. On \resWigN{} fault-free missions the diagnostic turn caused no extra false alarms (\resWigNoneAlarmOff{} without it and \resWigNoneAlarmOn{} with it).
+
+\subsection{Exact false alarm probability}\label{sec:tails}
+The scatter statistic $D$ follows a chi-square distribution only if the sensors are exactly as noisy as the filter assumes. If they are not, the residuals in a window are correlated Gaussians with some covariance $\mat{\Sigma}$. Diagonalising $\mat{\Sigma}$ turns $D$ into a weighted sum of independent squares, $D=\sum_i\lambda_iZ_i^2$, where the $\lambda_i$ are the eigenvalues of $\mat{\Sigma}$. These follow from the filter recursion and the true noise sources.
+
+The moment generating function is $M(z)=\prod_i(1-2\lambda_iz)^{-1/2}$, which is analytic for $\operatorname{Re}z<1/(2\lambda_{\max})$. Inverting this transform for the density and integrating the density from $x$ to infinity, which requires $\operatorname{Re}z>0$, gives
+\begin{equation}
+  P(D>x)=\frac{1}{2\pi i}\int_{c-i\infty}^{c+i\infty}\frac{M(z)\,e^{-xz}}{z}\,dz,\qquad 0<c<\frac{1}{2\lambda_{\max}} .
+  \label{eq:contour}
+\end{equation}
+By Cauchy's theorem the line can be moved without changing the value, as long as it crosses no singularity. It is placed through the saddle point, where $\frac{d}{dz}\left[\ln M(z)-xz-\ln z\right]=0$, and bent into the parabola $z=c+iy+\beta y^2$ with $\beta>0$. The branch cut of $M$ on the real axis to the right of $1/(2\lambda_{\max})$ stays inside the parabola, and $e^{-xz}$ now decays along the path. Simpson's rule can then evaluate very small probabilities accurately. With all $\lambda_i=1$ it reproduces the chi-square tail to nine digits. Imhof \cite{imhof1961} gave a related inversion for the same distribution.
+
+\Cref{tab:tails} checks the theory where simulation can reach. At the actual alarm threshold the probabilities are too small to simulate easily, and \eqref{eq:contour} is needed. If the tracker is \SI{10}{\percent} noisier than assumed, the chance of a false alarm per check rises from $\resTailBase$ to $\resTailTen$, a factor of about \resTailGrow{} (\cref{fig:tails}). A modest error in the assumed noise therefore undoes a careful choice of threshold.
+
+\begin{table}[ht]
+\centering\small
+\caption{Chance that one check of the tracker's scatter statistic exceeds a score of 2.5, in percent. The simulated values carry one standard error.}\label{tab:tails}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+True noise & Simulated & Equation \eqref{eq:contour}\\
+\midrule
+As assumed & $\resTailSimA\pm\resTailSeA$ & \resTailExA\\
+\SI{5}{\percent} higher & $\resTailSimB\pm\resTailSeB$ & \resTailExB\\
+\SI{10}{\percent} higher & $\resTailSimC\pm\resTailSeC$ & \resTailExC\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.62\linewidth]{tails}
+\caption{False alarm probability of the scatter statistic at the flight threshold, from \eqref{eq:contour}.}\label{fig:tails}
+\end{figure}
+
+\FloatBarrier
+\section{Embedded implementation}
+The filter, the chi-square detector and the guard were also written in portable C99 with no dynamic memory, global variables or input/output. Both versions were run side by side in closed loop. In double precision the attitude estimates agree to about \SI{e-15}{\radian}. In single precision, as used by the floating-point unit of a typical microcontroller, they agree to about \SI{e-6}{\radian}, one hundredth of the star tracker noise. The replay tests, the diagnostic turn and the random forest exist only in Python. The C code has not been timed on real hardware.
+
+\section{Results}\label{sec:results}
+
+\subsection{Test missions}
+Each four-minute mission visits three random targets, and the straight path between two targets may cross the sun zone. The test set has \resNPerKind{} missions for each of the six faults and \resNNone{} without a fault. Every mission was flown with seven setups using the same targets, noise and fault, giving \resNRuns{} runs. A mission \emph{succeeds} if the camera never comes within \ang{30} of the sun and the average pointing error over the last \SI{10}{\second} is below \ang{0.5}. Both are measured from the true state, not the estimate. ``Perfect diagnosis'' is told the right answer \SI{1}{\second} after the fault, so it shows how much of the remaining loss is not the fault of the diagnosis.
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.82\linewidth]{example}
+\caption{A \resExKind{} fault at \SI{\resExTime}{\second}, chosen because it shows the difference clearly. The fault is invisible while the satellite holds still and is diagnosed \SI{\resExDelay}{\second} later, when the next turn begins.}\label{fig:example}
+\end{figure}
+
+\subsection{Overall outcome}
+\begin{table}[ht]
+\centering\small
+\caption{Results over the \resNFault{} faulted missions, with \SI{95}{\percent} Wilson intervals. Bold marks the best setup, leaving out perfect diagnosis.}\label{tab:overall}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Setup & Success (\%) & Broke sun limit (\%) & Correct part (\%)\\
+\midrule
+Unprotected & \resSuccessUnp\ [\resSuccessUnpLo, \resSuccessUnpHi] & \resViolationUnp\ [\resViolationUnpLo, \resViolationUnpHi] & ---\\
+Guard only & \resSuccessGrd\ [\resSuccessGrdLo, \resSuccessGrdHi] & \resViolationGrd\ [\resViolationGrdLo, \resViolationGrdHi] & ---\\
+Guard + chi-square & \resSuccessChi\ [\resSuccessChiLo, \resSuccessChiHi] & \resViolationChi\ [\resViolationChiLo, \resViolationChiHi] & \resCorrectChi\\
+Guard + replay test & \resSuccessRep\ [\resSuccessRepLo, \resSuccessRepHi] & \resViolationRep\ [\resViolationRepLo, \resViolationRepHi] & \resCorrectRep\\
+Guard + patient replay & \resSuccessPat\ [\resSuccessPatLo, \resSuccessPatHi] & \textbf{\resViolationPat}\ [\resViolationPatLo, \resViolationPatHi] & \resCorrectPat\\
+Guard + forest & \textbf{\resSuccessFor}\ [\resSuccessForLo, \resSuccessForHi] & \resViolationFor\ [\resViolationForLo, \resViolationForHi] & \textbf{\resCorrectFor}\\
+\midrule
+Guard + perfect diagnosis & \resSuccessOra\ [\resSuccessOraLo, \resSuccessOraHi] & \resViolationOra\ [\resViolationOraLo, \resViolationOraHi] & 100\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:overall,fig:success} give the main result. Because each mission was flown with every setup, the methods can be compared mission by mission with the exact McNemar test. The forest succeeded on \resMcSuccessRepForest{} missions where the replay test failed, and the reverse happened \resMcSuccessRepRival{} times ($p=\resMcSuccessRepP$). Against the plain chi-square test the counts are \resMcSuccessChiForest{} and \resMcSuccessChiRival{} ($p=\resMcSuccessChiP$).
+
+On the fault-free missions the false alarm rate was \resFAFor\pc{} [\resFAForLo, \resFAForHi] for the forest and \resFAChi\pc{} [\resFAChiLo, \resFAChiHi] for the chi-square alarm shared by the other methods. Both are consistent with the \SI{2}{\percent} target, so the forest did not win by being allowed more false alarms.
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.86\linewidth]{success}
+\caption{Success rate by fault and setup.}\label{fig:success}
+\end{figure}
+
+\subsection{Waiting for evidence}
+The patient replay test succeeded on \resMcPatRepA{} missions where the original replay test failed, and the reverse happened \resMcPatRepB{} times ($p=\resMcPatRepP$). Its success rate cannot be told apart from the forest's (\resMcPatForA{} against \resMcPatForB{}, $p=\resMcPatForP$). It never broke the sun limit and never dropped the wrong sensor in the \resPatSensors{} missions with a sensor fault.
+
+Its cost is indecision. It named no part in \resPatNone{} missions, \resPatNoneDrift{} of them gyro drifts, which is why its share of correct diagnoses is lower than that of the original test. \Cref{fig:map} shows why this did little harm: slow drifts settle at a small error, and \resPatNoneOk{} of the \resPatNone{} missions still succeeded.
+
+The patient test was designed after the results of the other setups on this test set were known. To guard against tuning by hindsight, its design was fixed and it was flown on a further \resNFault{} faulted and \resNNone{} fault-free missions with new seeds (\cref{tab:confirm}). The conclusion held. Over both sets it had \resPatPooledViol{} violations in \resPatPooledN{} faulted missions, which puts the true rate below \resPatPooledHi\pc{} at \SI{95}{\percent} confidence for missions of this kind. It is still not fail-safe: in \cref{sec:wiggle}, one mission was lost after a false wheel alarm, a case this test does not cover.
+
+\begin{table}[ht]
+\centering\small
+\caption{Confirmation on \resNFault{} new faulted missions and \resNNone{} new fault-free ones.}\label{tab:confirm}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Setup & Success (\%) & Sun violations & Correct part (\%) & False alarms (\%)\\
+\midrule
+Guard + replay test & \resNewRep\ [\resNewRepLo, \resNewRepHi] & \resNewRepViol & \resNewRepCorrect & \resNewRepFA\\
+Guard + patient replay & \resNewPat\ [\resNewPatLo, \resNewPatHi] & \resNewPatViol & \resNewPatCorrect & \resNewPatFA\\
+Guard + forest & \resNewFor\ [\resNewForLo, \resNewForHi] & \resNewForViol & \resNewForCorrect & \resNewForFA\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Naming the right part matters more than speed}
+The alarms sound about equally fast. The median delay over all detected faults was \SI{\resDelayFor}{\second} for the forest and \SI{\resDelayChi}{\second} for the chi-square alarm (\cref{fig:delays}). The difference lies in what they blame (\cref{fig:confusion}). The plain test finds nearly every gyro fault but usually blames the star tracker, for the reason given in \cref{sec:diagnosis}. The satellite then switches off its good sensor and keeps the bad one.
+
+This can be worse than doing nothing. For stuck-gyro faults, the camera broke the sun limit in \resGyroStuckViolChi\pc{} of missions with the plain test, compared with \resGyroStuckViolGrd\pc{} with no diagnosis at all. The replay test reduced this to \resGyroStuckViolRep\pc{}, the forest to \resGyroStuckViolFor\pc{} and the patient replay test to \resGyroStuckViolPat\pc{} (\cref{fig:violation}).
+
+The plain test, the replay test and the forest broke the sun limit in \resViolationChiCount{}, \resViolationRepCount{} and \resViolationForCount{} missions respectively. \emph{Every one} of these followed a wrong diagnosis. With the patient test and with perfect diagnosis there were none.
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.82\linewidth]{violation}
+\caption{How often the camera came within \ang{30} of the sun.}\label{fig:violation}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.60\linewidth]{confusion}
+\caption{Which part each method blamed, as a share of faults of each type. Missions with an alarm before the fault are excluded.}\label{fig:confusion}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.78\linewidth]{delays}
+\caption{Alarm delay. A stuck tracker cannot be seen until the satellite next turns, which explains its long tail.}\label{fig:delays}
+\end{figure}
+
+\subsection{Does the guard hold?}
+A hostile controller was written to steer the camera straight at the sun (\cref{fig:phase}). Without the guard it reaches the sun. With the guard and healthy sensors, the satellite brakes along the barrier and settles close to the \ang{31.5} predicted by \cref{prop:safe}.
+
+The guard depends on knowing the attitude. Without diagnosis, a stuck sensor feeds it a false attitude, and the guard-only setup broke the limit in \resViolationGrd\pc{} of faulted missions. Used alone, it improved success on \resGuardOnlyBetter{} missions and harmed none. Its main value is in combination with correct diagnosis.
+
+\begin{figure}[htbp]
+\centering\includegraphics[width=0.78\linewidth]{phase}
+\caption{Eight hostile missions with and without the guard. The guarded paths follow the barrier and stop outside the keep-out zone.}\label{fig:phase}
+\end{figure}
+
+\FloatBarrier
+\subsection{Searching for the worst case}
+Random missions can miss rare failures. Differential evolution \cite{storn1997} was therefore used to search over targets, fault time and severity for the mission with the smallest true sun angle (\cref{tab:search}). A first search, on tracker offsets with the normal controller, found no violation, so the search was moved to the scenarios below.
+
+\begin{table}[ht]
+\centering\small
+\caption{Worst missions found by the optimiser. The limit is \ang{30}.}\label{tab:search}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Scenario & Missions tried & Violations & Smallest sun angle\\
+\midrule
+No fault, hostile controller & \resEvalsHostile & \resWorstBadHostile & \ang{\resWorstHostile}\\
+Tracker offset, hostile controller, forest & \resEvalsOffHostile & \resWorstBadOffHostile & \ang{\resWorstOffHostile}\\
+Gyro stuck, normal controller, replay test & \resEvalsStuckRep & \resWorstBadStuckRep & \ang{\resWorstStuckRep}\\
+Gyro stuck, normal controller, forest & \resEvalsStuckFor & \resWorstBadStuckFor & \ang{\resWorstStuckFor}\\
+Gyro stuck, normal controller, patient replay & \resEvalsStuckPat & \resWorstBadStuckPat & \ang{\resWorstStuckPat}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The search found a violation even for the forest. It came near the end of the search budget, so a longer search might find worse. In the worst mission for both the forest and the replay test, a stuck gyro was blamed on the tracker. This confirms the pattern seen in the random missions. The same search found no violation for the patient test, but a short search cannot prove that none exists.
+
+\subsection{What perfect diagnosis cannot fix}
+Even with perfect diagnosis, \resOraFailures{} missions failed on pointing. Nine of them had lost the star tracker. The satellite then navigates by gyro alone, and its heading error slowly grows past \ang{0.5}. The other three ran out of time on the detour around the sun, and flying them again with no fault left a similar error. The first is a limit of the sensors, the second a weakness of the simple detour rule.
+
+\section{Limitations}\label{sec:limits}
+\begin{itemize}
+\item \textbf{Simulation only.} No hardware was used. The noise, friction and fault models are simplified, and flexible structures, fuel slosh, magnetic torquers and star tracker blinding are left out.
+\item \textbf{The forest was tested on what it was trained on.} The fault types and severity ranges were the same in training and testing. Its performance on unfamiliar faults is unknown, whereas the statistical tests make no assumption about fault type.
+\item \textbf{The rivals are not the strongest possible.} A bank of filters, one per fault, might do better than any method here.
+\item \textbf{One fault at a time, and no second chances.} The software never reverses a diagnosis. The patient test applies only to the choice between the two sensors, so a false wheel alarm can still use up the one decision.
+\item \textbf{The survival map covers one fault.} The predictions were tested for gyro drift on a satellite holding still. Stuck sensors during fast turns are nonlinear and were studied only by simulation. The time to be sure assumes a known fault, so a practical test takes longer.
+\item \textbf{The cost model is simple.} It counts only sun exposure, averages over four sensor faults and assumes one unit of evidence per check.
+\item \textbf{The false alarm rate is high for real use.} Two percent per four-minute mission suits a comparison but not a satellite in service.
+\item \textbf{The guard's proof is conditional.} It assumes continuous time, a known state and enough motor torque.
+\end{itemize}
+
+\section{Conclusion}
+A satellite with a sensor or wheel fault can usually recover without pointing its camera at the sun, provided it blames the right part. Acting on a wrong diagnosis can be more dangerous than not diagnosing at all, and the analysis explains why: for most gyro drifts, waiting costs a small, bounded error, while dropping the wrong sensor lets the error grow without limit.
+
+This turned a finding into a design rule. A classical test that waits until the evidence justifies the risk had a success rate statistically indistinguishable from the random forest's without any training data, and it had no sun violations in \resPatPooledN{} faulted missions. For this satellite, knowing when not to decide was worth as much as a better classifier.
+
+\paragraph{Reproducibility.} The command \texttt{python scripts/reproduce.py} regenerates the experimental results, figures and result tables from fixed random seeds.
+
+\begin{thebibliography}{99}\small
+\bibitem{lefferts1982} E.~J. Lefferts, F.~L. Markley and M.~D. Shuster, ``Kalman filtering for spacecraft attitude estimation,'' \emph{Journal of Guidance, Control, and Dynamics}, vol.~5, no.~5, pp.~417--429, 1982.
+\bibitem{markley2014} F.~L. Markley and J.~L. Crassidis, \emph{Fundamentals of Spacecraft Attitude Determination and Control}. Springer, 2014.
+\bibitem{wilson1931} E.~B. Wilson and M.~M. Hilferty, ``The distribution of chi-square,'' \emph{Proceedings of the National Academy of Sciences}, vol.~17, no.~12, pp.~684--688, 1931.
+\bibitem{breiman2001} L.~Breiman, ``Random forests,'' \emph{Machine Learning}, vol.~45, no.~1, pp.~5--32, 2001.
+\bibitem{pedregosa2011} F.~Pedregosa et al., ``Scikit-learn: Machine learning in Python,'' \emph{Journal of Machine Learning Research}, vol.~12, pp.~2825--2830, 2011.
+\bibitem{ames2017} A.~D. Ames, X.~Xu, J.~W. Grizzle and P.~Tabuada, ``Control barrier function based quadratic programs for safety critical systems,'' \emph{IEEE Transactions on Automatic Control}, vol.~62, no.~8, pp.~3861--3876, 2017.
+\bibitem{ames2019} A.~D. Ames et al., ``Control barrier functions: Theory and applications,'' in \emph{Proc. European Control Conference}, 2019, pp.~3420--3431.
+\bibitem{wald1945} A.~Wald, ``Sequential tests of statistical hypotheses,'' \emph{Annals of Mathematical Statistics}, vol.~16, no.~2, pp.~117--186, 1945.
+\bibitem{imhof1961} J.~P. Imhof, ``Computing the distribution of quadratic forms in normal variables,'' \emph{Biometrika}, vol.~48, no.~3/4, pp.~419--426, 1961.
+\bibitem{storn1997} R.~Storn and K.~Price, ``Differential evolution: A simple and efficient heuristic for global optimization over continuous spaces,'' \emph{Journal of Global Optimization}, vol.~11, pp.~341--359, 1997.
+\end{thebibliography}
+\end{document}

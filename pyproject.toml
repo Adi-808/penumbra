@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "penumbra"
 version = "1.0.0"
-description = "Fault diagnosis, recovery and sun-avoidance for a simulated satellite (made using Claude AI)"
+description = "Fault diagnosis, recovery and sun-avoidance for a simulated satellite"
 requires-python = ">=3.11"
 dependencies = ["numpy", "scipy", "scikit-learn", "pandas", "matplotlib"]
 

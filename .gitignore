@@ -8,3 +8,4 @@ __pycache__/
 report/*.aux
 report/*.log
 STUDY_GUIDE.md
+results/
