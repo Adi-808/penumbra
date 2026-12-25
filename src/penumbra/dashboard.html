@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Penumbra telemetry</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#191919;--mute:#666;--grid:#e4e4e4;--zone:#f1f1f1;--a:#f47230;--b:#257de0}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#191919;--ink:#efefef;--mute:#9c9c9c;--grid:#333;--zone:#262626;--a:#e76624;--b:#338ced}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:960px;margin:auto;padding:28px 16px}h1{font-size:24px;margin:0}h2{font-size:16px;margin:26px 0 4px}
+p{color:var(--mute);margin:4px 0 14px}select{font:inherit;padding:6px 8px;max-width:100%}
+.key{display:flex;flex-wrap:wrap;gap:18px;margin:14px 0}.key i{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:middle}
+svg{width:100%;height:auto;display:block;touch-action:pan-y}svg text{fill:var(--mute);font-size:12px}
+.wrap{position:relative}.tip{position:absolute;top:8px;pointer-events:none;background:var(--bg);border:1px solid var(--grid);border-radius:6px;padding:6px 9px;font-size:13px;display:none;white-space:nowrap}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:right;padding:6px 10px;border-bottom:1px solid var(--grid)}th:first-child,td:first-child{text-align:left}th{color:var(--mute);font-weight:500}
+</style></head><body><main>
+<h1>Penumbra telemetry</h1><p>Simulated missions, replayed from an SQLite log.</p>
+<label for="pick">Mission </label><select id="pick"></select>
+<div class="key"><span><i style="background:var(--a)"></i>Unprotected</span><span><i style="background:var(--b)"></i>Guard + forest</span></div>
+<p id="story"></p>
+<h2>Camera–sun angle (degrees)</h2><div class="wrap" id="c1"></div>
+<h2>Pointing error (degrees, log scale)</h2><div class="wrap" id="c2"></div>
+<h2>Fastest wheel (rad/s)</h2><div class="wrap" id="c3"></div>
+<h2>All faulted test missions</h2><div class="scroll"><table id="tab"></table></div>
+</main><script>
+const D=/*DATA*/;
+const $=i=>document.getElementById(i),nice=s=>s.replaceAll('_',' ');
+const pairs=[];for(let i=0;i<D.runs.length;i+=2)pairs.push([D.runs[i],D.runs[i+1]]);
+pairs.forEach((p,i)=>$('pick').add(new Option(`${nice(p[0].kind)} at ${p[0].fault_time.toFixed(0)} s (${p[0].note})`,i)));
+const W=920,H=230,L=48,R=12,T=20,B=26;
+function chart(id,pair,get,opt){
+  const el=$(id),tm=pair[0].data.at(-1)[0],f=opt.log?v=>Math.log10(Math.max(v,opt.lo)):v=>v;
+  const all=pair.flatMap(r=>r.data.map(get)),hi=opt.hi??Math.max(...all)*1.05,lo=opt.lo??0;
+  const x=t=>L+(W-L-R)*t/tm,y=v=>H-B-(H-B-T)*(f(v)-f(lo))/(f(hi)-f(lo));
+  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${opt.name}">`;
+  if(opt.zone)s+=`<rect x="${L}" y="${y(opt.zone)}" width="${W-L-R}" height="${y(lo)-y(opt.zone)}" fill="var(--zone)"/><text x="${L+6}" y="${y(opt.zone)+15}">keep-out zone</text>`;
+  const ticks=opt.ticks??[0,.25,.5,.75,1].map(k=>Math.round(hi*k));
+  for(const v of ticks)s+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${L-7}" y="${y(v)+4}" text-anchor="end">${v}</text>`;
+  for(let t=0;t<=tm;t+=40)s+=`<text x="${x(t)}" y="${H-7}" text-anchor="middle">${t} s</text>`;
+  for(const e of pair[1].events){const right=e.name!='fault';
+    s+=`<line x1="${x(e.t)}" x2="${x(e.t)}" y1="${T}" y2="${H-B}" stroke="var(--ink)" stroke-dasharray="${right?'6 4':'2 3'}"/><text x="${x(e.t)+(right?4:-4)}" y="13" text-anchor="${right?'start':'end'}">${e.name}</text>`}
+  pair.forEach((r,i)=>s+=`<polyline fill="none" stroke="var(--${'ab'[i]})" stroke-width="2" points="${r.data.map(d=>x(d[0]).toFixed(1)+','+y(get(d)).toFixed(1)).join(' ')}"/>`);
+  el.innerHTML=s+`<line class="cur" y1="${T}" y2="${H-B}" stroke="var(--mute)" visibility="hidden"/></svg><div class="tip"></div>`;
+  const svg=el.firstChild,cur=svg.querySelector('.cur'),tip=el.lastChild;
+  svg.onpointermove=e=>{const b=svg.getBoundingClientRect(),px=(e.clientX-b.left)*W/b.width,t=Math.min(tm,Math.max(0,(px-L)/(W-L-R)*tm)),
+    k=Math.min(pair[0].data.length-1,Math.round(t/tm*(pair[0].data.length-1))),d=pair.map(r=>get(r.data[k]));
+    cur.setAttribute('x1',x(pair[0].data[k][0]));cur.setAttribute('x2',x(pair[0].data[k][0]));cur.setAttribute('visibility','visible');
+    tip.style.display='block';tip.innerHTML=`${pair[0].data[k][0].toFixed(1)} s<br>Unprotected: ${d[0].toFixed(2)}<br>Guard + forest: ${d[1].toFixed(2)}`;
+    const q=px*b.width/W;tip.style.left=(q>b.width/2?q-tip.offsetWidth-12:q+12)+'px'};
+  svg.onpointerleave=()=>{cur.setAttribute('visibility','hidden');tip.style.display='none'}}
+function show(){const p=pairs[$('pick').value],ev=p[1].events,al=ev.find(e=>e.name=='diagnosed'),say=r=>`closest to the sun ${r.min_sun_deg.toFixed(1)}°, final error ${r.final_deg.toFixed(2)}°`;
+  $('story').textContent=`Failed part: ${ev.find(e=>e.name=='fault').detail}. ${al?`Blamed: ${al.detail} at ${al.t.toFixed(1)} s.`:'No alarm was raised.'} Unprotected: ${say(p[0])}. Guard + forest: ${say(p[1])}.`;
+  chart('c1',p,d=>d[1],{name:'Camera to sun angle',hi:180,zone:30,ticks:[0,30,60,120,180]});
+  chart('c2',p,d=>d[2],{name:'Pointing error',log:1,lo:.001,hi:180,ticks:[.001,.01,.1,1,10,100]});
+  chart('c3',p,d=>Math.max(...d.slice(3).map(Math.abs)),{name:'Fastest wheel speed',hi:Math.ceil(Math.max(...p.flatMap(r=>r.data.flatMap(d=>d.slice(3).map(Math.abs))))/100)*100})}
+$('pick').onchange=show;show();
+$('tab').innerHTML='<tr><th>Setup</th><th>Missions</th><th>Success</th><th>Broke sun limit</th></tr>'+D.summary.map(r=>`<tr><td>${r.config}</td><td>${r.n}</td><td>${r.success.toFixed(1)}%</td><td>${r.violation.toFixed(1)}%</td></tr>`).join('');
+</script><footer style="margin:24px 0;font-size:13px;opacity:.75">By Aditeya Natarajan.</footer>
+</body></html>
